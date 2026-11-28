@@ -56,10 +56,16 @@ class ReadPolicy:
 
 
 class ReadStatus(str, Enum):
+    """GATED means the presence gate reported absent; do not reuse older text.
+
+    GATED results have None text, confidence and source_frame_id.
+    """
+
     READ = "READ"
     CACHED = "CACHED"
     SUPPRESSED = "SUPPRESSED"
     RATE_LIMITED = "RATE_LIMITED"
+    GATED = "GATED"
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,6 +75,9 @@ class TextResult:
     Callers must account for capture and action latency when using text: for
     example, three capture frames plus three action frames means at least six
     frames of staleness even for a fresh read.
+
+    GATED means the presence gate reported absent: text, confidence and
+    source_frame_id are None, and consumers must not reuse older text.
     """
 
     region: str
@@ -94,20 +103,30 @@ class TextReader:
 
     Cached text originates at source_frame_id, which may precede the requested
     frame_id. External capture and action latency makes it older still.
+    A GATED result means the region's presence gate reported absent. Its text,
+    confidence and source_frame_id are None; do not reuse older text.
     """
 
     def __init__(
         self, engine: TextEngine, regions: Mapping[str, TextRegion], policy: ReadPolicy, *,
         suppress: Callable[[], bool] | None = None, clock: Callable[[], float] = time.perf_counter,
+        gates: Mapping[str, Callable[[], bool]] | None = None,
     ) -> None:
         for name, region in regions.items():
             if not isinstance(region, TextRegion) or name != region.name:
                 raise ValueError("region mapping keys must match TextRegion names")
+        if gates is not None:
+            for name, gate in gates.items():
+                if name not in regions:
+                    raise ValueError(f"gate references unknown region '{name}'")
+                if not callable(gate):
+                    raise ValueError(f"gate for region '{name}' must be callable")
         self._engine = engine
         self._regions = dict(regions)
         self._policy = policy
         self._suppress = suppress
         self._clock = clock
+        self._gates = dict(gates) if gates is not None else {}
         self.reset()
 
     def reset(self) -> None:
@@ -116,6 +135,10 @@ class TextReader:
 
     def read(self, frame: StampedFrame, region_name: str) -> TextResult:
         region = self._regions[region_name]
+        gate = self._gates.get(region_name)
+        if gate is not None and not gate():
+            self._cache.pop(region_name, None)
+            return TextResult(region_name, None, None, frame.frame_id, ReadStatus.GATED, None, False, None)
         cached = self._cache.get(region_name)
 
         def previous(status: ReadStatus) -> TextResult:

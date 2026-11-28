@@ -3,7 +3,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from framework.contrib.text import ReadPolicy, ReadStatus, TextReader, TextRegion
+from framework.contrib.text import ReadPolicy, ReadStatus, TextReader, TextRegion, TextResult
 from framework.interfaces import StampedFrame
 
 
@@ -157,3 +157,94 @@ def test_invalid_engine_result_is_not_cached(setup: tuple) -> None:
     engine.read = valid_read
     clock.now = 0.5
     assert reader.read(frame(2), "first").status == ReadStatus.READ
+
+
+@pytest.fixture
+def gated_setup() -> tuple:
+    clock = Clock()
+    engine = Engine(clock)
+    present = [True]
+    suppressed = [False]
+    regions = {
+        "first": TextRegion("first", (0, 0, 2, 2), ()),
+        "second": TextRegion("second", (0, 0, 2, 2), ()),
+    }
+    reader = TextReader(
+        engine, regions, ReadPolicy(2, 30), suppress=lambda: suppressed[0],
+        clock=clock, gates={"first": lambda: present[0]},
+    )
+    return reader, engine, clock, present, suppressed
+
+
+def test_gate_true_matches_ungated_behavior(gated_setup: tuple) -> None:
+    reader, engine, _, _, _ = gated_setup
+    assert reader.read(frame(1), "first").status == ReadStatus.READ
+    result = reader.read(frame(2), "first")
+    assert (result.status, result.text, result.source_frame_id) == (ReadStatus.CACHED, "read 1", 1)
+    assert len(engine.calls) == 1
+
+
+def test_gate_false_clears_cache_and_forces_same_pixels_to_be_read_again(gated_setup: tuple) -> None:
+    reader, engine, clock, present, _ = gated_setup
+    assert reader.read(frame(1), "first").status == ReadStatus.READ
+    present[0] = False
+    result = reader.read(frame(2), "first")
+    assert result == TextResult("first", None, None, 2, ReadStatus.GATED, None, False, None)
+    assert len(engine.calls) == 1
+    present[0] = True
+    clock.now = 0.5
+    result = reader.read(frame(3), "first")
+    assert (result.status, result.text, result.source_frame_id) == (ReadStatus.READ, "read 2", 3)
+    assert len(engine.calls) == 2
+
+
+def test_gate_false_does_not_consume_rate_limit_slot(gated_setup: tuple) -> None:
+    reader, engine, clock, present, _ = gated_setup
+    assert reader.read(frame(1), "first").status == ReadStatus.READ
+    clock.now = 10.0
+    present[0] = False
+    assert reader.read(frame(2), "first").status == ReadStatus.GATED
+    present[0] = True
+    assert reader.read(frame(3), "first").status == ReadStatus.READ
+    assert len(engine.calls) == 2
+
+
+def test_gate_precedes_suppression(gated_setup: tuple) -> None:
+    reader, engine, _, present, suppressed = gated_setup
+    suppressed[0] = True
+    present[0] = False
+    assert reader.read(frame(1), "first").status == ReadStatus.GATED
+    present[0] = True
+    assert reader.read(frame(2), "first").status == ReadStatus.SUPPRESSED
+    assert not engine.calls
+
+
+def test_gate_exception_propagates() -> None:
+    clock = Clock()
+
+    def fail() -> bool:
+        raise RuntimeError("gate failed")
+
+    reader = TextReader(Engine(clock), {"first": TextRegion("first", (0, 0, 2, 2), ())},
+                        ReadPolicy(2, 30), clock=clock, gates={"first": fail})
+    with pytest.raises(RuntimeError, match="gate failed"):
+        reader.read(frame(1), "first")
+
+
+@pytest.mark.parametrize("gates", [{"missing": lambda: True}, {"first": False}])
+def test_invalid_gates(gates: dict) -> None:
+    clock = Clock()
+    with pytest.raises(ValueError, match="gate"):
+        TextReader(Engine(clock), {"first": TextRegion("first", (0, 0, 2, 2), ())},
+                   ReadPolicy(2, 30), gates=gates)
+
+
+def test_gate_only_invalidates_its_region(gated_setup: tuple) -> None:
+    reader, engine, clock, present, _ = gated_setup
+    assert reader.read(frame(1), "second").status == ReadStatus.READ
+    present[0] = False
+    assert reader.read(frame(2), "first").status == ReadStatus.GATED
+    assert reader.read(frame(3), "second").status == ReadStatus.CACHED
+    clock.now = 0.5
+    assert reader.read(frame(4, 1), "second").status == ReadStatus.READ
+    assert len(engine.calls) == 2
