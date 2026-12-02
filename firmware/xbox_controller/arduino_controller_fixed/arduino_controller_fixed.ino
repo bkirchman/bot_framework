@@ -2,10 +2,24 @@
 #include <WiFiUdp.h>
 #include <Joystick_ESP32S2.h>
 #include "DFRobot_DF2301Q.h"
+#include <IRsend.h>
+
+#define IR_TX_PIN 38
+#define XBOX_IR_WAKE_REPEATS 2
+
+// Xbox media remote "Xbox/Power On/Home": verified on console 2026-12-02;
+// repeats required; confirmed by two independent sources per operator bench results.
+// 32-bit NEC, MSB-first. Untested alternate "Power" code: 0x011B946B.
+const uint32_t XBOX_IR_WAKE_CODE = 0x011B26D9;
+IRsend ir_send(IR_TX_PIN);
 
 /*
- * CHANGELOG - v2.1 Duration Extensions
+ * CHANGELOG - v2.2 IR Wake
  * ===================================================
+ * v2.2 Changes:
+ * 1. Added transmit-only ir_wake command with UDP ack and Serial bench output
+ * 2. IR transmission with two repeats blocks ~324ms; never use during gameplay
+ *
  * v2.1 Changes:
  * 1. Added button_N_duration commands for timed self-release of button_N
  * 2. Added hat_duration command for timed self-release of hat_x/hat_y to neutral
@@ -136,6 +150,7 @@ void setup()
     Serial.begin(115200);
     pinMode(LED_BUILTIN, OUTPUT);
     digitalWrite(LED_BUILTIN, LOW);
+    ir_send.begin();
     joystick.begin();
 
     // Configure axis ranges to -100 to 100
@@ -398,6 +413,14 @@ void sendReloadAck(uint32_t seq)
     sendResponse(response);
 }
 
+void sendIrWakeAck(uint32_t seq)
+{
+    char response[64];
+    snprintf(response, sizeof(response),
+             "{\"msg_type\":\"ack\",\"seq\":%u,\"cmd\":\"ir_wake\"}\n", seq);
+    sendResponse(response);
+}
+
 void updateStickStates()
 {
     uint32_t current_time = millis();
@@ -651,6 +674,24 @@ void handleCommand(String command)
         sendPong(current_seq);
         if (DEBUG)
             Serial.println("Ping received, pong sent");
+        return;
+    }
+
+    if (command.startsWith("ir_wake:"))
+    {
+        if (command != "ir_wake:1")
+        {
+            Serial.println("ir_wake rejected: value must be 1");
+            return;
+        }
+
+        // Blocks ~324ms and stalls HID reports. Only send when the console is asleep.
+        ir_send.sendNEC(XBOX_IR_WAKE_CODE, 32, XBOX_IR_WAKE_REPEATS);
+        Serial.println("ir_wake: transmitted Xbox NEC code 0x011B26D9 with 2 repeat frames");
+        if (response_mode >= 1)
+        {
+            sendIrWakeAck(current_seq);
+        }
         return;
     }
 

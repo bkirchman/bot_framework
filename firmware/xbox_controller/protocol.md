@@ -1,7 +1,10 @@
 # Xbox Controller Firmware Protocol Reference
 
-This document describes the command protocol implemented by the current Arduino firmware in `arduino_controller_fixed.ino`.
+This document describes the command protocol implemented by the v2.2 Arduino firmware in [arduino_controller_fixed.ino](arduino_controller_fixed/arduino_controller_fixed.ino).
 It is a behavior reference only.
+
+Build dependency: **IRremoteESP8266 2.9.0 exactly**, using `IRsend` only (no IR receiver).
+Target: `esp32:esp32:um_feathers2` on Arduino-ESP32 core **3.3.10**.
 
 ## 1. Overview
 
@@ -81,7 +84,7 @@ Entries named `seq` and `resp` are skipped during per-command dispatch because t
 
 Command keys use three patterns:
 
-- Fixed command keys: `ping`, `reload`, `trigger`, `trigger_duration`, `trigger_lt`, `trigger_lt_duration`, `aim_x`, `aim_y`, `aim_duration`, `move_x`, `move_y`, `move_duration`, `hat_x`, `hat_y`, `hat_duration`
+- Fixed command keys: `ping`, `reload`, `ir_wake`, `trigger`, `trigger_duration`, `trigger_lt`, `trigger_lt_duration`, `aim_x`, `aim_y`, `aim_duration`, `move_x`, `move_y`, `move_duration`, `hat_x`, `hat_y`, `hat_duration`
 - Indexed key families: `button_N`, `axis_N`
 - Indexed duration key family: `button_N_duration`
 - Packet metadata: `seq`, `resp`
@@ -408,6 +411,53 @@ Responses when `resp=2`:
 
 Special behavior: duration arming is separate from directional state updates; raw `hat_x`/`hat_y` still work without duration.
 
+### 3.12 `ir_wake` (transmit-only Xbox IR)
+
+- Key: `ir_wake`
+- Value: `1` only; other values are rejected with a Serial diagnostic, without transmitting or acknowledging.
+- Output: `IR_TX_PIN` = GPIO **38**.
+- Code: `XBOX_IR_WAKE_CODE` = **0x011B26D9**, published Xbox media remote
+  "Xbox/Power On/Home" code, **verified on this console on 2026-12-02**.
+  Confirmed by two independent sources per operator bench results.
+- Encoding: 32-bit NEC, MSB-first.
+  Calls `sendNEC(XBOX_IR_WAKE_CODE, 32, XBOX_IR_WAKE_REPEATS)`,
+  where `XBOX_IR_WAKE_REPEATS` = **2**: one full NEC frame followed by two
+  NEC repeat frames. Repeats are required; a single frame was ignored on the bench.
+- Verified behavior: **opens Home when the console is on; wakes it from Sleep**.
+- Untested alternate "Power" code: **0x011B946B**; it is not sent automatically.
+
+Typical packet:
+
+```json
+{"seq":1013,"resp":1,"ir_wake":1}
+```
+
+Responses when `resp=1` or `resp=2`, after transmission:
+
+```json
+{"msg_type":"ack","seq":1013,"cmd":"ir_wake"}
+```
+
+With `resp=0` (or omitted), no UDP response is sent. No `complete` event is emitted.
+The ack confirms transmission, not that the console woke.
+Every transmission also prints this bench-test line to Serial, even with `DEBUG=false`:
+
+```text
+ir_wake: transmitted Xbox NEC code 0x011B26D9 with 2 repeat frames
+```
+
+**Safety warning:** transmit is blocking, stalling HID reports, UDP command
+dispatch, and timed self-release updates. **Never send during gameplay.**
+IRremoteESP8266 2.9.0 pads the full frame and each repeat frame with an idle gap
+to at least **108.08 ms** (`193 * 560` microseconds). With two repeat frames,
+the entire blocking call is at least approximately **324.24 ms**
+(`(1 + 2) * 193 * 560 = 324240` microseconds), plus setup/scheduling overhead.
+Plan for that full stall; timing has not been measured on this board.
+Send only when the console is asleep/off: while on, this code opens Home.
+The firmware cannot determine console state. Python must verify that the
+capture card shows no live signal before sending; a responsive FeatherS2 ping
+does not establish whether the console is on.
+
 ## 4. Response Payload Reference
 
 This section summarizes exact response schema by message type.
@@ -436,6 +486,7 @@ Untimed helpers:
 ```json
 {"msg_type":"ack","seq":<seq>,"cmd":"button","btn":<index>,"pressed":<0|1>}
 {"msg_type":"ack","seq":<seq>,"cmd":"reload"}
+{"msg_type":"ack","seq":<seq>,"cmd":"ir_wake"}
 ```
 
 ### 4.3 `complete`
@@ -473,6 +524,7 @@ Self-release means the firmware itself performs the release transition after a d
 | `hat_duration` | Yes |
 | `reload` | Yes |
 | `ping` | N/A |
+| `ir_wake` | N/A (single IR transmission) |
 | `axis_N` (legacy) | No |
 
 Caller responsibility for non-self-releasing families (`button_N`, `hat_x/hat_y`, `axis_N`): send explicit follow-up packets to return state to neutral/released values.
