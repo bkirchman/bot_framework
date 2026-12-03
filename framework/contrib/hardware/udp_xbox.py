@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import socket
 import threading
+import time
 from collections.abc import Callable, Mapping
 from typing import Any, Optional
 
@@ -52,6 +53,9 @@ class UDPXboxOutput(OutputDevice):
     def close(self) -> None:
         self._stop_listener()
         self._send_socket.close()
+
+    def send_ir_wake(self) -> None:
+        self.execute(Action(frame_id=-1, timestamp=time.monotonic(), payload={"ir_wake": 1}))
 
     def ping(self, timeout: float = 1.0) -> bool:
         sequence = self._next_sequence()
